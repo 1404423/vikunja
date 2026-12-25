@@ -114,7 +114,11 @@ func (td *TaskDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 
 	newTaskIDs := map[int64]int64{td.TaskID: newTask.ID}
 	covers := map[int64]int64{td.TaskID: originalTask.CoverImageAttachmentID}
-	if err := duplicateTaskAttachments(s, newTaskIDs, covers, doer); err != nil {
+	copies, err := duplicateTaskAttachments(s, newTaskIDs, covers, doer)
+	if err != nil {
+		return err
+	}
+	if err := RewriteCopiedLinks(s, []int64{newTask.ID}, CopiedItems{Attachments: copies}, false); err != nil {
 		return err
 	}
 	if err := copyTaskReferences(s, newTaskIDs); err != nil {

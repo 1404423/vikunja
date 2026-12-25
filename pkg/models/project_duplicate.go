@@ -19,6 +19,8 @@ package models
 import (
 	"bytes"
 	"io"
+	"maps"
+	"slices"
 
 	"code.vikunja.io/api/pkg/files"
 	"code.vikunja.io/api/pkg/log"
@@ -104,14 +106,26 @@ func (pd *ProjectDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 
 	log.Debugf("Duplicated project %d into new project %d", pd.ProjectID, pd.Project.ID)
 
-	newTaskIDs, err := duplicateTasks(s, doer, pd)
+	newTaskIDs, attachmentCopies, err := duplicateTasks(s, doer, pd)
 	if err != nil {
 		return
 	}
 
 	log.Debugf("Duplicated all tasks from project %d into %d", pd.ProjectID, pd.Project.ID)
 
-	err = duplicateViews(s, pd, doer, newTaskIDs)
+	viewMap := make(map[int64]int64)
+	err = duplicateViews(s, pd, doer, newTaskIDs, viewMap)
+	if err != nil {
+		return
+	}
+
+	// Only now, when the comments and views are copied too
+	err = RewriteCopiedLinks(s, slices.Collect(maps.Values(newTaskIDs)), CopiedItems{
+		Attachments: attachmentCopies,
+		Tasks:       newTaskIDs,
+		Projects:    map[int64]int64{pd.ProjectID: pd.Project.ID},
+		Views:       viewMap,
+	}, false)
 	if err != nil {
 		return
 	}
@@ -188,7 +202,7 @@ func (pd *ProjectDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 	return
 }
 
-func duplicateViews(s *xorm.Session, pd *ProjectDuplicate, doer web.Auth, taskMap map[int64]int64) (err error) {
+func duplicateViews(s *xorm.Session, pd *ProjectDuplicate, doer web.Auth, taskMap, viewMap map[int64]int64) (err error) {
 	// Duplicate Views
 	views := make(map[int64]*ProjectView)
 	err = s.Where("project_id = ?", pd.ProjectID).Find(&views)
@@ -197,7 +211,6 @@ func duplicateViews(s *xorm.Session, pd *ProjectDuplicate, doer web.Auth, taskMa
 	}
 
 	oldViewIDs := []int64{}
-	viewMap := make(map[int64]int64)
 	// createProjectView discards both bucket ids, they are remapped below once
 	// the duplicated buckets exist.
 	oldDefaultBucketIDs := make(map[int64]int64, len(views))
@@ -355,11 +368,11 @@ func duplicateProjectBackground(s *xorm.Session, pd *ProjectDuplicate, sourceFil
 	return nil
 }
 
-func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTaskIDs map[int64]int64, err error) {
+func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTaskIDs map[int64]int64, copies map[AttachmentRef]AttachmentRef, err error) {
 	// Get all tasks + all task details
 	tasks, _, _, err := getTasksForProjects(s, []*Project{{ID: ld.ProjectID}}, doer, &taskSearchOptions{}, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(tasks) == 0 {
@@ -384,7 +397,7 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 
 	err = createTasks(s, ld.Project.ID, tasks, doer, false, false, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i, t := range tasks {
 		newTaskIDs[oldTaskIDs[i]] = t.ID
@@ -392,8 +405,9 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 
 	log.Debugf("Duplicated all tasks from project %d into %d", ld.ProjectID, ld.Project.ID)
 
-	if err := duplicateTaskAttachments(s, newTaskIDs, covers, doer); err != nil {
-		return nil, err
+	copies, err = duplicateTaskAttachments(s, newTaskIDs, covers, doer)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Copy label tasks (not the labels)
@@ -407,7 +421,7 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 		lt.ID = 0
 		lt.TaskID = newTaskIDs[lt.TaskID]
 		if _, err := s.Insert(lt); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -429,7 +443,7 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 			if IsErrUserDoesNotHaveAccessToProject(err) {
 				continue
 			}
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -445,14 +459,14 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 		c.ID = 0
 		c.TaskID = newTaskIDs[c.TaskID]
 		if _, err := s.Insert(c); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	log.Debugf("Duplicated all comments from project %d into %d", ld.ProjectID, ld.Project.ID)
 
 	if err := copyTaskReferences(s, newTaskIDs); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Relations in that project
@@ -472,7 +486,7 @@ func duplicateTasks(s *xorm.Session, doer web.Auth, ld *ProjectDuplicate) (newTa
 		r.OtherTaskID = otherTaskID
 		r.TaskID = newTaskIDs[r.TaskID]
 		if _, err := s.Insert(r); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 

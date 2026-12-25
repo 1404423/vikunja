@@ -148,6 +148,8 @@ func insertFromStructure(s *xorm.Session, str []*models.ProjectWithTasksAndBucke
 	archivedProjects := []int64{}
 	imported := &importedTasks{
 		byOldID:     make(map[int64]*models.Task),
+		copies:      make(map[models.AttachmentRef]models.AttachmentRef),
+		views:       make(map[int64]int64),
 		attachments: make(map[attachmentKey]*models.TaskAttachment),
 	}
 
@@ -206,6 +208,9 @@ func insertFromStructure(s *xorm.Session, str []*models.ProjectWithTasksAndBucke
 		}
 	}
 
+	if err = imported.rewriteLinks(s, projectsByOldID); err != nil {
+		return err
+	}
 	if len(archivedProjects) > 0 {
 		_, err = s.
 			Cols("is_archived").
@@ -248,6 +253,9 @@ func seedMissingTaskPositions(tasks []*models.TaskWithComments) {
 
 // importedTasks collects the tasks of all projects, so relations can point across projects.
 type importedTasks struct {
+	// attachments in the source and what they became, to rewrite embedded images
+	copies      map[models.AttachmentRef]models.AttachmentRef
+	views       map[int64]int64 // old view id to new one
 	attachments map[attachmentKey]*models.TaskAttachment
 	all         []*models.Task
 	byOldID     map[int64]*models.Task
@@ -271,6 +279,29 @@ func (imp *importedTasks) createRelations(s *xorm.Session, user *user.User) erro
 		p.task.RelatedTasks[p.kind] = append(p.task.RelatedTasks[p.kind], other)
 	}
 	return models.CreateTaskRelationsForImport(s, imp.all, user)
+}
+
+// rewriteLinks points links in the imported tasks to the imported items.
+func (imp *importedTasks) rewriteLinks(s *xorm.Session, projects map[int64]*models.Project) error {
+	copied := models.CopiedItems{
+		Attachments: imp.copies,
+		Tasks:       make(map[int64]int64, len(imp.byOldID)),
+		Projects:    make(map[int64]int64, len(projects)),
+		Views:       imp.views,
+	}
+	for oldID, t := range imp.byOldID {
+		copied.Tasks[oldID] = t.ID
+	}
+	for oldID, p := range projects {
+		copied.Projects[oldID] = p.ID
+	}
+
+	taskIDs := make([]int64, 0, len(imp.all))
+	for _, t := range imp.all {
+		taskIDs = append(taskIDs, t.ID)
+	}
+	// The export may come from another instance
+	return models.RewriteCopiedLinks(s, taskIDs, copied, true)
 }
 
 func createProject(s *xorm.Session, project *models.ProjectWithTasksAndBuckets, archivedProjectIDs *[]int64, labels map[string]*models.Label, user *user.User, provider FileProvider, createdFiles *[]int64, imported *importedTasks) (err error) {
@@ -407,6 +438,7 @@ func createProjectWithEverything(s *xorm.Session, project *models.ProjectWithTas
 				return
 			}
 			viewsByOldIDs[oldID] = view
+			imported.views[oldID] = view.ID
 		}
 
 		for oldID, bucket := range bucketsByOldID {
@@ -783,7 +815,7 @@ func createProjectWithEverything(s *xorm.Session, project *models.ProjectWithTas
 }
 
 func (imp *importedTasks) createAttachmentFromProvider(s *xorm.Session, t *models.Task, a *models.TaskAttachment, user *user.User, provider FileProvider, createdFiles *[]int64) error {
-	oldID := a.ID
+	oldID, oldTaskID := a.ID, a.TaskID
 	var key attachmentKey
 	if shared, ok := provider.(sharedAttachmentProvider); ok {
 		key = attachmentKey{entry: shared.AttachmentKey(a), name: a.File.Name}
@@ -803,6 +835,10 @@ func (imp *importedTasks) createAttachmentFromProvider(s *xorm.Session, t *model
 		if key.entry != "" {
 			imp.attachments[key] = a
 		}
+	}
+
+	if oldID != 0 && oldTaskID != 0 {
+		imp.copies[models.AttachmentRef{TaskID: oldTaskID, AttachmentID: oldID}] = models.AttachmentRef{TaskID: t.ID, AttachmentID: a.ID}
 	}
 
 	if oldID != 0 && t.CoverImageAttachmentID == oldID {
